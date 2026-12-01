@@ -115,3 +115,69 @@ end
 
 return {1, level, capacity}
 """
+
+# Token bucket
+# ------------
+
+TOKEN_BUCKET: Final = """
+-- token_bucket.lua
+--
+-- KEYS[1]  : cache key  (e.g. "throttle:<user>:<endpoint>")
+-- ARGV[1]  : max_requests        (integer)
+-- ARGV[2]  : duration_in_seconds (integer)
+-- ARGV[3]  : view_only      (integer whether or not we only want to view data)
+--
+-- Scaled-unit invariant (mirrors the Python class):
+--   capacity          = max_requests * duration_in_seconds
+--   per-request cost  = -duration_in_seconds (tokens are spent)
+--   refill rate       = max_requests scaled-units / second
+--
+-- A new (or fully expired) bucket starts FULL.
+--
+-- Returns a three-element array:
+--   [1] allowed      : 1 = request allowed, 0 = denied
+--   [2] tokens       : current scaled tokens AFTER this call
+--   [3] capacity     : max_requests * duration_in_seconds
+
+local key          = KEYS[1]
+local max_requests = tonumber(ARGV[1])
+local duration     = tonumber(ARGV[2])
+local view_only    = tonumber(ARGV[3])
+local capacity     = max_requests * duration
+
+-- Use Redis server clock so the timestamp is always consistent
+-- with the data stored in Redis (no Python <-> Redis skew).
+local time_reply = redis.call("TIME")        -- {seconds, microseconds}
+local now        = tonumber(time_reply[1])   -- integer seconds
+
+-- ── load stored state ──────────────────────────────────────────────────────
+local raw       = redis.call("HMGET", key, "tokens", "last_time")
+local tokens    = tonumber(raw[1]) or capacity
+local last_time = tonumber(raw[2]) or now
+
+-- ── refill ─────────────────────────────────────────────────────────────────
+-- Every elapsed second adds max_requests scaled units, capped at capacity.
+local elapsed = math.max(0, now - last_time)
+tokens        = math.min(capacity, tokens + elapsed * max_requests)
+
+-- ── spend ──────────────────────────────────────────────────────────────────
+if tokens < duration then
+    -- Not enough tokens for one request.
+    -- Do NOT update stored state: nothing was spent.
+    return {0, tokens, capacity}
+end
+
+-- Only update values, when non-viewing:
+if view_only == 0 then
+    tokens = tokens - duration
+
+    -- Persist tokens and the current timestamp.
+    redis.call("HSET", key, "tokens", tokens, "last_time", now)
+    -- An empty bucket refills completely in `duration` seconds
+    -- (capacity / max_requests), so after that much inactivity
+    -- the key is equivalent to "no key" (= full bucket) and can expire.
+    redis.call("EXPIRE", key, duration)
+end
+
+return {1, tokens, capacity}
+"""

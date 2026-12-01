@@ -6,7 +6,7 @@ from typing_extensions import override
 
 from dmr.exceptions import TooManyRequestsError
 from dmr.throttling.backends import CachedRateLimit
-from dmr.throttling.lua import LEAKY_BUCKET, SIMPLE_RATE
+from dmr.throttling.lua import LEAKY_BUCKET, TOKEN_BUCKET, SIMPLE_RATE
 
 if TYPE_CHECKING:
     from dmr.controller import Controller
@@ -275,6 +275,140 @@ class LeakyBucket(BaseThrottleAlgorithm):
         remaining = (
             scaled_units - cache_object['history'][0]
         ) // throttle.duration_in_seconds
+        reset = self._ceil_div(
+            throttle.duration_in_seconds,
+            throttle.max_requests,
+        )
+        return throttle.collect_response_headers(
+            endpoint,
+            controller,
+            remaining=remaining,
+            reset=reset,
+            report_all=report_all,
+        )
+
+    def _ceil_div(self, dividend: int, divisor: int) -> int:
+        """Integer ceiling division for non-negative values."""
+        return (dividend + divisor - 1) // divisor
+
+
+class TokenBucket(BaseThrottleAlgorithm):
+    """
+    Token bucket algorithm.
+
+    The bucket starts full and holds up to ``max_requests`` requests worth
+    of tokens. Each request spends one request worth of tokens,
+    and tokens are refilled at a steady rate.
+    Unlike :class:`dmr.throttling.algorithms.SimpleRate`,
+    which resets after a fixed window, ``TokenBucket`` refills
+    continuously, but still allows a short burst of up to
+    ``max_requests`` requests after a period of inactivity.
+
+    Internally, the amount of tokens is stored in scaled units
+    as ``tokens * duration`` so all arithmetic stays integer-only.
+    Each request spends ``duration`` scaled units.
+    Every elapsed second ``max_requests`` scaled units are refilled,
+    up to the capacity of ``max_requests * duration``.
+
+    .. seealso::
+
+        https://en.wikipedia.org/wiki/Token_bucket
+
+    """
+
+    __slots__ = ()
+
+    @override
+    def transaction_script(self, script_format: str) -> str | None:
+        if script_format == 'lua':
+            return TOKEN_BUCKET
+        return super().transaction_script(script_format)
+
+    @override
+    def access(
+        self,
+        endpoint: 'Endpoint',
+        controller: 'Controller[BaseSerializer]',
+        throttle: 'SyncThrottle | AsyncThrottle',
+        cache_object: CachedRateLimit | None,
+    ) -> CachedRateLimit:
+        """Check access; raise when there are not enough tokens."""
+        cache_object, now = self._process_cache(throttle, cache_object)
+        # First, refill the bucket for the elapsed time:
+        cache_object = self._refill(throttle, cache_object, now)
+        # Do the check:
+        if cache_object['history'][0] < throttle.duration_in_seconds:
+            raise TooManyRequestsError(
+                headers=self._report_usage(
+                    endpoint,
+                    controller,
+                    throttle,
+                    cache_object,
+                    cache_object['time'],
+                ),
+            )
+        # Spend one request worth of scaled units:
+        cache_object['history'][0] -= throttle.duration_in_seconds
+        return cache_object
+
+    @override
+    def report_usage(
+        self,
+        endpoint: 'Endpoint',
+        controller: 'Controller[BaseSerializer]',
+        throttle: 'SyncThrottle | AsyncThrottle',
+        cache_object: CachedRateLimit | None,
+    ) -> dict[str, str]:
+        """Report throttling usage without spending tokens."""
+        cache_object, now = self._process_cache(throttle, cache_object)
+        cache_object = self._refill(throttle, cache_object, now)
+        return self._report_usage(
+            endpoint,
+            controller,
+            throttle,
+            cache_object,
+            now=now,
+            report_all=False,
+        )
+
+    def _process_cache(
+        self,
+        throttle: 'SyncThrottle | AsyncThrottle',
+        cache_object: CachedRateLimit | None,
+    ) -> tuple[CachedRateLimit, int]:
+        now = int(time.time())
+        if cache_object is None:
+            # A new bucket starts full:
+            capacity = throttle.max_requests * throttle.duration_in_seconds
+            return CachedRateLimit(history=[capacity], time=now), now
+        return cache_object, now
+
+    def _refill(
+        self,
+        throttle: 'SyncThrottle | AsyncThrottle',
+        cache_object: CachedRateLimit,
+        now: int,
+    ) -> CachedRateLimit:
+        elapsed = max(0, now - cache_object['time'])
+        capacity = throttle.max_requests * throttle.duration_in_seconds
+        tokens = min(
+            capacity,
+            # Scaled tokens:
+            cache_object['history'][0] + elapsed * throttle.max_requests,
+        )
+        return CachedRateLimit(history=[tokens], time=now)
+
+    def _report_usage(
+        self,
+        endpoint: 'Endpoint',
+        controller: 'Controller[BaseSerializer]',
+        throttle: 'SyncThrottle | AsyncThrottle',
+        cache_object: CachedRateLimit,
+        now: int,
+        *,
+        report_all: bool = True,
+    ) -> dict[str, str]:
+        remaining = cache_object['history'][0] // throttle.duration_in_seconds
         reset = self._ceil_div(
             throttle.duration_in_seconds,
             throttle.max_requests,
